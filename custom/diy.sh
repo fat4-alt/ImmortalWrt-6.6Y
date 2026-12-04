@@ -375,36 +375,8 @@ echo "[diy] 提醒：刷机时请勿勾选『保留配置』。旧 /etc/config/f
 echo "      option fullcone=0 会覆盖新固件默认值；若已保留，刷完执行："
 echo "      uci set firewall.@defaults[0].fullcone=1; uci commit firewall; /etc/init.d/firewall restart"
 
-# ============================================================
 # 增补（v13）：修正 MTK mtwifi DBDC 双频 BSSID 相同 —— 本段为唯一新增内容
-# ------------------------------------------------------------
-# 实测确认的根因（设备：FZSWrt / MT7981 / mtwifi 私有驱动）：
-#   * 无 hostapd，AP netdev 为 ra0(2.4G) / rax0(5G)，驱动不实现
-#     SIOCSIFHWADDR，运行时 ip link set 一律 Not supported。
-#   * MTK 规则：5G BSSID = 2.4G base 首字节 OR 0x02（官方 MT7981
-#     commit 的 MAC 表：WLAN 2g 00:0c:43 / WLAN 5g 02:0c:43）。
-#   * 本机 base 首字节 a6 = 0b10100110，bit1 已经是 1，
-#     a6 | 0x02 = a6 → 派生幂等 → 两个频段信标 BSSID 完全相同。
-#   * apcli0=a2 / apclix0=ae 正是同规则下 bit2 / bit3 翻转，交叉印证。
-#
-# 修法（v13 独立脚本已在真机验证通过）：
-#   把 base 首字节清成 int(f/4)*4（清 bit1 与多播位），a6 -> a4；
-#   驱动自动派生 5G = a6，实测 ra0=A4:4B:17:39:43:A5 /
-#   rax0=A6:4B:17:39:43:A5，两个 Access Point 不同、5G 可连。
-#
-# 固化方式（与 v7/v8 开机自愈同一套，已验证可靠）：
-#   1) 编译期把脚本写进 package/base-files/files/etc/（rootfs 自带，
-#      不依赖 uci-defaults 是否执行，刷机勾「保留配置」也不丢）。
-#   2) uci-defaults/turboacc 首次开机调用 config：wifi 未起，只改
-#      DAT 与 UCI，不 reload。
-#   3) init.d/turboacc 的 start_service 末尾后台 15s / 35s 各调用
-#      apply：wifi 起来后复核运行时 BSSID；已分开则零干预。
-#
-# 明确不做：不写 Factory/EEPROM/mtd2（无线校准区）；不改 SSID /
-#   加密 / 信道；不动 b1.dat（让驱动自行派生 5G）；不调用 iwpriv。
-# 不改 di.sh 原有任何逻辑：.config / firewall / JS / rpcd / Makefile /
-#   custom 三 txt / bind_rate=30 / HNAT / kmod-nft-fullcone 全部照旧。
-# ============================================================
+
 mkdir -p package/base-files/files/etc
 
 # 清掉 v10 / v11 的无效残留（若 Fork 里的 di.sh 是那两版）
@@ -413,13 +385,7 @@ rm -f package/base-files/files/etc/wifi-bssid-dedup.sh
 cat > package/base-files/files/etc/wifi-bssid-bit1.sh <<'WIFIBIT1_EOF'
 #!/bin/sh
 # v13: MTK mtwifi DBDC —— 清 base 首字节 bit1，恢复 5G MAC 自动派生
-# installed into rootfs by di.sh at build time.
-#
-# 用法: wifi-bssid-bit1.sh [config|apply]
-#   config : 开机早期（wifi 未起），按 DAT 里的 base 判断并修正
-#   apply  : wifi 起来后，按运行时 BSSID 判断，已分开则零干预
-#
-# 测试用环境变量（真机不用设）: WBD_ROOT / WBD_MT / WBD_CONF
+
 TAG=wifi-bssid-bit1
 MODE=${1:-apply}
 ROOT=${WBD_ROOT:-}
@@ -452,7 +418,7 @@ fi
 [ -n "$base" ] || { log "no base MAC found, skip"; exit 0; }
 
 # ---- 2. 清首字节 bit1(0x02) 与 bit0(多播位) ----
-# a6 -> a4；驱动随后把 5G 派生为 a4|0x02 = a6
+
 new=$(awk -v mac="$base" '
     function hx(c) { return index("0123456789abcdef", tolower(c)) - 1 }
     function b2(s) { return hx(substr(s,1,1))*16 + hx(substr(s,2,1)) }

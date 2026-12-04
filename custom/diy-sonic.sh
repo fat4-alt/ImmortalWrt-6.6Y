@@ -2513,14 +2513,7 @@ __SONIC_EOF_9__
 echo "[diy] ✓ 10 个 sonic 补丁已写入（fw4 那份加了等长 modprobe nft_masq 保险）"
 
 # ---------------- 3.5/4 防火墙页面开关：准备 feed 与补丁文件 ----------------
-# 时序：workflow 第 5 步先跑 diy.sh，再跑 feeds update/install -a，所以本脚本
-# 执行时 feeds/luci 尚不存在。这里只提前拉取 luci 这一个 feed（其余 feed 仍由
-# workflow 全量拉取），补丁文件写到 /tmp；4/4 段的 Python 负责 dry-run 与放置。
-#
-# 已核实 OpenWrt 24.10 scripts/feeds：src-git 的 update 是 `git pull --ff-only`，
-# 不删除未跟踪文件，因此 workflow 后续的 `feeds update -a` 不会把放进 patches/
-# 的补丁冲掉。po/zh_Hans/firewall.po 是已跟踪文件，追加会让 git pull 冲突，
-# 故本版不改；中文界面下新标签显示英文 msgid，功能不受影响。
+
 LUCI_PKG="feeds/luci/applications/luci-app-firewall"
 
 cat > /tmp/sonic_luci.patch <<'__LUCIPATCH_EOF__'
@@ -2607,15 +2600,8 @@ else
 fi
 
 
-# ============================================================
 # 4/4 强制源码变换 + 全量自检
-# ------------------------------------------------------------
-#  * 第一层：Python 逐处精确字符串替换（不依赖行号 / hunk，幂等）
-#  * 第二层：JS 行级兜底（上游轻微改动导致失配时按结构安全清理）
-#  * 第三层：libnftnl PKG_FIXUP、firewall.config 两层开关（已在 REPL 里）、
-#            所有 sonic 补丁的 hunk 计数校验
-#  * 第四层：强制自检，任一未达标立即 sys.exit(1) 终止编译
-# ============================================================
+
 cat > /tmp/diy_transform.py <<'PYEOF'
 # -*- coding: utf-8 -*-
 import os, re, sys, subprocess, shutil
@@ -2668,32 +2654,7 @@ REPL = {
 
 
 # ---------- v13：MTK mtwifi DBDC 双频 BSSID 修正（清 base 首字节 bit1） ----------
-# 实测根因（FZSWrt / MT7981 / mtwifi 私有驱动，无 hostapd）：
-#   * ra0(2.4G) / rax0(5G) 由驱动从单一 base 派生，且驱动不实现
-#     SIOCSIFHWADDR，运行时 ip link set 一律 Not supported；UCI 的
-#     UCI 里的 bssid / macaddr 字段同样不进驱动。
-#   * MTK 规则：5G BSSID = 2.4G base 首字节 OR 0x02（官方 MT7981
-#     commit 的 MAC 表：WLAN 2g 00:0c:43 / WLAN 5g 02:0c:43）。
-#   * 本机 base 首字节 a6 = 0b10100110，bit1 已置位，
-#     a6 | 0x02 = a6 -> 派生幂等 -> 两个频段信标 BSSID 完全相同。
-#   * apcli0=a2 / apclix0=ae 正是同规则下 bit2 / bit3 翻转，交叉印证。
-# 修法：把 base 首字节清成 int(f/4)*4（a6 -> a4），驱动自动派生 5G=a6。
-# 真机实测：ra0=A4:4B:17:39:43:A5 / rax0=A6:4B:17:39:43:A5，5G 可连。
-# 明确不做：不写 Factory/EEPROM/mtd2（无线校准区）；不改 b1.dat
-#   （交给驱动派生）；不动 SSID / 加密 / 信道；不调用 iwpriv。
-# 落点：编译期 rootfs 自带脚本（不怕刷机勾「保留配置」）、
-#   UCD 首次 config、INIT 15s / 35s 各一次 apply 复核（已分开则零干预）。
-# 不改本文件其余任何逻辑（sonic 补丁 / 5 协议 / UI / bind_rate / HNAT）。
-ROOTFS = 'package/base-files/files/etc/wifi-bssid-bit1.sh'
-WIFI_BIT1_SH = r'''#!/bin/sh
-# v13: MTK mtwifi DBDC —— 清 base 首字节 bit1，恢复 5G MAC 自动派生
-# installed into rootfs by di.sh at build time.
-#
-# 用法: wifi-bssid-bit1.sh [config|apply]
-#   config : 开机早期（wifi 未起），按 DAT 里的 base 判断并修正
-#   apply  : wifi 起来后，按运行时 BSSID 判断，已分开则零干预
-#
-# 测试用环境变量（真机不用设）: WBD_ROOT / WBD_MT / WBD_CONF
+
 TAG=wifi-bssid-bit1
 MODE=${1:-apply}
 ROOT=${WBD_ROOT:-}
@@ -2726,7 +2687,7 @@ fi
 [ -n "$base" ] || { log "no base MAC found, skip"; exit 0; }
 
 # ---- 2. 清首字节 bit1(0x02) 与 bit0(多播位) ----
-# a6 -> a4；驱动随后把 5G 派生为 a4|0x02 = a6
+
 new=$(awk -v mac="$base" '
     function hx(c) { return index("0123456789abcdef", tolower(c)) - 1 }
     function b2(s) { return hx(substr(s,1,1))*16 + hx(substr(s,2,1)) }
@@ -2969,8 +2930,7 @@ else:
     print('[diy]   init.d/turboacc: 开机自愈已存在（幂等）')
 
 # ---------- 第三层 A1b：v13 BSSID 修正（写 rootfs 脚本 + uci-defaults 调用） ----------
-# 复用 A1 的 exit 0 锚点；A1 把块插在锚点「之前」且自身保留锚点，故这里
-# 用 rfind 定位最后一个 exit 0，v13 段落在 A1 块之后、exit 0 之前。
+
 os.makedirs(os.path.dirname(ROOTFS), exist_ok=True)
 write(ROOTFS, WIFI_BIT1_SH)
 os.chmod(ROOTFS, 0o755)
@@ -3078,8 +3038,7 @@ else:
     print('[diy]   内核补丁冲突预检：未发现其它补丁改同一文件')
 
 # ---------- 第三层 D：把 fullcone 开关放回「网络 → 防火墙」页面 ----------
-# 只写【未跟踪】补丁文件到包的 patches/ 目录，编译阶段由 OpenWrt 自动应用；
-# 绝不修改 feeds/luci 里已跟踪的文件（否则 workflow 后续的 git pull 会冲突）。
+
 LUCI_PKG = 'feeds/luci/applications/luci-app-firewall'
 ZONES = os.path.join(LUCI_PKG, 'htdocs/luci-static/resources/view/firewall/zones.js')
 OFFICIAL = '/tmp/sonic_luci.patch'

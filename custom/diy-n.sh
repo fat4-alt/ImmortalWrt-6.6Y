@@ -625,8 +625,9 @@ echo "      脚本编译期打进 /etc/wifi-bssid-bit1.sh，勾『保留配置�
 #   25.12 写 hnat_wan_if / hnat_lan_if / hnat_lan2_if；6.6 debugfs 无此三者；
 #   6.6 的 hnat_ppd_if 只写不回显（read 仅 pr_info 到内核日志）；
 #   24.10 的 ucode 模块集与 25.12 不同，故改用纯 POSIX shell 实现。
-# 保留的行为：GMAC/extdev 识别、rxppd 挂 LAN 桥、写 PPD、
-#            reload 时清 stale FOE 再恢复 hook、状态一致零干预。
+# 保留的行为：ext 以驱动 external_interface 为权威（sysfs 扫描仅 fallback）、
+#            GMAC/PPD 识别、rxppd 挂 LAN 桥、reload 时清 stale FOE 再恢复 hook、
+#            状态一致零干预。
 # 本段只新增文件与自检，不改动上面任何逻辑。
 # ==========================================================================
 
@@ -718,19 +719,35 @@ else
 	done
 fi
 
-# --- active external devices: usb/wwan/eth, excluding GMAC roots & switch ports ---
+# --- external devices: the 6.6 driver table is authoritative ---
+# hnat_ext_show() prints: "ext devices [0] = wwan0,  (dev=..., ifindex=N)".
+# This tree registers ra0/rax0/wwan0 itself. The 25.12-style sysfs scan
+# (usb*/wwan*/eth* + IFF_UP) returns an empty list here: WiFi names do not
+# match and a cellular wwan0 may still be dialing when fw4 reloads.
 ext=""
-for p in /sys/class/net/*; do
-	[ -e "$p" ] || continue
-	d=${p##*/}
-	case "$d" in usb*|wwan*|eth*) ;; *) continue ;; esac
-	case " $roots " in *" $d "*) continue ;; esac
-	[ -d "$p/bridge" ] && continue
-	[ -e "$p/phys_switch_id" ] && [ -e "$p/phys_port_name" ] && continue
-	fl=$(cat "$p/flags" 2>/dev/null)
-	case "$fl" in 0x*) [ $(( ${fl:-0} & 1 )) -eq 1 ] || continue ;; *) continue ;; esac
-	ext="$ext $d"
-done
+ext_src=none
+if [ -r "$HD/external_interface" ]; then
+	ext=$(awk -F'[=,]' 'BEGIN { ORS = " " } /ext devices/ {
+		gsub(/^[ \t]+|[ \t]+$/, "", $2);
+		if ($2 != "") print $2
+	}' "$HD/external_interface" 2>/dev/null)
+	case "$ext" in *[![:space:]]*) ext_src=driver ;; esac
+fi
+
+# Fallback only when the driver table is empty. Keep the 25.12-style name
+# scan but do NOT require IFF_UP (a cellular WAN may not be up yet).
+if [ "$ext_src" = "none" ]; then
+	for p in /sys/class/net/*; do
+		[ -e "$p" ] || continue
+		d=${p##*/}
+		case "$d" in usb*|wwan*|eth*) ;; *) continue ;; esac
+		case " $roots " in *" $d "*) continue ;; esac
+		[ -d "$p/bridge" ] && continue
+		[ -e "$p/phys_switch_id" ] && [ -e "$p/phys_port_name" ] && continue
+		ext="$ext $d"
+	done
+	case "$ext" in *[![:space:]]*) ext_src=sysfs ;; esac
+fi
 
 # --- PPD: GMAC root behind the LAN bridge, else the first root ---
 ppd=""
@@ -774,11 +791,11 @@ hook=$(awk 'NR==1{print $1}' "$HD/hook_toggle" 2>/dev/null)
 drv_ext=$(tr '\n' ' ' < "$HD/external_interface" 2>/dev/null)
 
 if [ "$need_rx" -eq 0 ] && [ "$need_ppd" -eq 0 ]; then
-	log "in sync: br=${br:-none} ext=[${ext:-}] ppd=${ppd:-none} rx_master=${rx_master:-none} hook=$hook | zero change"
+	log "in sync: br=${br:-none} ext=[${ext:-}] src=$ext_src ppd=${ppd:-none} rx_master=${rx_master:-none} hook=$hook | zero change"
 	exit 0
 fi
 
-log "apply: mode=$MODE br=${br:-none} ext=[${ext:-}] ppd=${ppd:-none} roots=[${roots:-}] hook=$hook driver_ext=[$drv_ext]"
+log "apply: mode=$MODE br=${br:-none} ext=[${ext:-}] src=$ext_src ppd=${ppd:-none} roots=[${roots:-}] hook=$hook driver_ext=[$drv_ext]"
 
 rc=0
 # Disable the hook first: this clears stale FOE entries before attributes change.
@@ -948,6 +965,10 @@ checks = [
   "printf '0' > \"$HD/hook_toggle\"" in code and "printf '1' > \"$HD/hook_toggle\"" in code),
  ('状态一致时零动作（严格幂等）',
   'zero change' in code and 'need_rx' in code and 'need_ppd' in code),
+ ('ext 以驱动 external_interface 为权威，sysfs 仅 fallback',
+  'external_interface' in code and '/ext devices/' in code
+  and 'ext_src=driver' in code and 'ext_src=sysfs' in code
+  and code.find('external_interface') < code.find('ext_src=sysfs')),
  ('锁串行化 + 退出清理',
   'mkdir "$LOCK"' in code and "trap 'rm -rf" in code),
  ('不碰 bind_rate / fullcone / wifi / EEPROM',
@@ -972,8 +993,8 @@ HNAT_PYEOF
 python3 /tmp/diy_hnat_check.py || exit 1
 echo
 echo "[diy] 提醒：hnat-detect 已移植（6.6 接口重映射版），刷完可用以下命令核对："
-echo "      logread | grep hnat-detect | tail -20"
-echo "      ip link show rxppd        # 5G/USB 外部设备做 WAN 时应挂在 br-lan"
+echo "      logread | grep hnat-detect | tail -20   # 期望 src=driver、ext=[ra0 wwan0 rax0]"
+echo "      ip link show rxppd        # 外部设备做 WAN 时应挂在 br-lan"
 echo "      cat /sys/kernel/debug/hnat/external_interface"
 echo "      cat /sys/kernel/debug/hnat/hook_toggle   # 应为 enabled"
 echo "[diy] 提醒：只在配置真的变化时才短暂 disable hook 清 stale FOE，稳态零干预；"
